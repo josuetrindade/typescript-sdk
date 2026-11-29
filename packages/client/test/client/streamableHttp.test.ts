@@ -430,6 +430,96 @@ describe('StreamableHTTPClientTransport', () => {
         expect(globalThis.fetch).toHaveBeenCalledTimes(2);
     });
 
+    it.each([
+        { status: 404, statusText: 'Not Found' },
+        { status: 406, statusText: 'Not Acceptable' }
+    ])('should attempt initial GET connection and handle $status gracefully', async ({ status, statusText }) => {
+        (globalThis.fetch as Mock).mockResolvedValueOnce({
+            ok: false,
+            status,
+            statusText
+        });
+
+        const errorSpy = vi.fn();
+        transport.onerror = errorSpy;
+
+        await transport.start();
+        await expect(transport['_startOrAuthSse']({})).resolves.toBeUndefined();
+        expect(errorSpy).not.toHaveBeenCalled();
+        expect(globalThis.fetch).toHaveBeenCalledWith(
+            expect.anything(),
+            expect.objectContaining({
+                method: 'GET',
+                headers: expect.any(Headers)
+            })
+        );
+
+        // Verify transport still works after graceful GET fallback
+        (globalThis.fetch as Mock).mockResolvedValueOnce({
+            ok: true,
+            status: 202,
+            headers: new Headers()
+        });
+
+        await transport.send({ jsonrpc: '2.0', method: 'test', params: {} } as JSONRPCMessage);
+        expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('should still throw SdkHttpError when GET SSE stream fails with unexpected status', async () => {
+        (globalThis.fetch as Mock).mockResolvedValueOnce({
+            ok: false,
+            status: 500,
+            statusText: 'Internal Server Error',
+            headers: new Headers()
+        });
+
+        const errorSpy = vi.fn();
+        transport.onerror = errorSpy;
+
+        await transport.start();
+        await expect(transport['_startOrAuthSse']({})).rejects.toThrow(
+            new SdkHttpError(SdkErrorCode.ClientHttpFailedToOpenStream, 'Failed to open SSE stream: Internal Server Error', {
+                status: 500,
+                statusText: 'Internal Server Error'
+            })
+        );
+        expect(errorSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('should still throw SdkHttpError on 404 after a GET SSE stream previously opened', async () => {
+        const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+                controller.close();
+            }
+        });
+        (globalThis.fetch as Mock)
+            .mockResolvedValueOnce({
+                ok: true,
+                status: 200,
+                headers: new Headers({ 'content-type': 'text/event-stream' }),
+                body: stream
+            })
+            .mockResolvedValueOnce({
+                ok: false,
+                status: 404,
+                statusText: 'Not Found',
+                headers: new Headers()
+            });
+
+        const errorSpy = vi.fn();
+        transport.onerror = errorSpy;
+
+        await transport.start();
+        await expect(transport['_startOrAuthSse']({})).resolves.toBeUndefined();
+        await expect(transport['_startOrAuthSse']({})).rejects.toThrow(
+            new SdkHttpError(SdkErrorCode.ClientHttpFailedToOpenStream, 'Failed to open SSE stream: Not Found', {
+                status: 404,
+                statusText: 'Not Found'
+            })
+        );
+        expect(errorSpy).toHaveBeenCalledTimes(1);
+    });
+
     it('should handle successful initial GET connection for SSE', async () => {
         // Set up readable stream for SSE events
         const encoder = new TextEncoder();
@@ -1903,6 +1993,57 @@ describe('StreamableHTTPClientTransport', () => {
             requestAbort.abort();
             expect(getSignal?.aborted).toBe(true);
         });
+
+        it.each([404, 406])(
+            'onRequestStreamEnd fires without onerror when a primed POST->GET resume hits %i (non-resumable terminal)',
+            async status => {
+                transport = new StreamableHTTPClientTransport(new URL('http://localhost:1234/mcp'), {
+                    reconnectionOptions: {
+                        initialReconnectionDelay: 5,
+                        maxRetries: 3,
+                        maxReconnectionDelay: 1000,
+                        reconnectionDelayGrowFactor: 1
+                    }
+                });
+                let streamController!: ReadableStreamDefaultController<Uint8Array>;
+                const primedStream = new ReadableStream<Uint8Array>({
+                    start(controller) {
+                        streamController = controller;
+                        controller.enqueue(new TextEncoder().encode('id: ev-1\ndata: \n\n'));
+                    }
+                });
+                const fetchMock = globalThis.fetch as Mock;
+                fetchMock.mockResolvedValueOnce({
+                    ok: true,
+                    status: 200,
+                    headers: new Headers({ 'content-type': 'text/event-stream' }),
+                    body: primedStream
+                });
+                fetchMock.mockResolvedValueOnce({
+                    ok: false,
+                    status,
+                    headers: new Headers()
+                });
+
+                const errorSpy = vi.fn();
+                transport.onerror = errorSpy;
+                const onStreamEnd = vi.fn();
+                await transport.start();
+                await transport.send(
+                    { jsonrpc: '2.0', method: 'subscriptions/listen', id: 'listen:0', params: {} },
+                    { requestSignal: new AbortController().signal, onRequestStreamEnd: onStreamEnd }
+                );
+                await vi.advanceTimersByTimeAsync(5);
+
+                streamController.close();
+                await vi.advanceTimersByTimeAsync(50);
+
+                expect(onStreamEnd).toHaveBeenCalledTimes(1);
+                expect(errorSpy).not.toHaveBeenCalled();
+                expect(fetchMock).toHaveBeenCalledTimes(2);
+                expect(fetchMock.mock.calls[1]![1]?.method).toBe('GET');
+            }
+        );
 
         it('per-request requestSignal abort BEFORE response headers: no misleading onerror; send() still rejects', async () => {
             // ARRANGE — fetch is in flight (pending promise) when the
